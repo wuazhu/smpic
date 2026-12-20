@@ -69,8 +69,10 @@ jobs:
         run: |
           set -euo pipefail
           VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
-          EXE=$(ls src-tauri/target/release/bundle/nsis/*_${VERSION}_x64-setup.exe | head -1)
+          # 安装包名含中文（productName），用 find 取，避免 glob 在 Windows runner 上的编码问题
+          EXE=$(find src-tauri/target/release/bundle/nsis -maxdepth 1 -name "*-setup.exe" -print -quit)
           SIG="$EXE.sig"
+          echo "installer: $EXE"
 
           # 安装包在桶里用英文名，避免 URL 里出现中文需要转义
           PKG="$RUNNER_TEMP/PicLogo_${VERSION}_x64-setup.exe"
