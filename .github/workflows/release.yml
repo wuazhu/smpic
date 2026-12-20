@@ -1,0 +1,106 @@
+name: release
+
+# 推送 v 开头的 tag 时自动构建、签名、发布到 GitHub Release，并同步到又拍云存储桶。
+# 用法：npm run release -- 0.1.1
+#
+# 存储桶布局（一个桶放多个项目，各自一个目录）：
+#   tauri-release/smpic/latest.json
+#   tauri-release/smpic/license.json           （仓库根有 license.json 时才上传）
+#   tauri-release/smpic/releases/v0.1.1/PicLogo_0.1.1_x64-setup.exe
+# 新项目只需要复制本文件，改 CDN_PREFIX 为项目名（如 BBB），endpoints 同步指向 /BBB/latest.json。
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+env:
+  CDN_BASE: http://tauri-release.test.upcdn.net
+  # 项目在存储桶里的目录名，换项目只改这一行
+  CDN_PREFIX: smpic
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      UPYUN_BUCKET: ${{ secrets.UPYUN_BUCKET }}
+      UPYUN_OPERATOR: ${{ secrets.UPYUN_OPERATOR }}
+      UPYUN_PASSWORD: ${{ secrets.UPYUN_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set version from tag
+        shell: bash
+        run: node scripts/set-version.mjs "${GITHUB_REF_NAME}"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - run: npm install
+
+      - name: Build & GitHub Release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: '上品打标 ${{ github.ref_name }}'
+          releaseBody: '更新内容见提交记录'
+          releaseDraft: false
+          includeUpdaterJson: true
+
+      - name: Upload installer + latest.json to Upyun (S3)
+        if: env.UPYUN_BUCKET != ''
+        shell: bash
+        env:
+          UPYUN_S3_ACCESS_KEY: ${{ secrets.UPYUN_S3_ACCESS_KEY }}
+          UPYUN_S3_SECRET_KEY: ${{ secrets.UPYUN_S3_SECRET_KEY }}
+        run: |
+          set -euo pipefail
+          VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          EXE=$(ls src-tauri/target/release/bundle/nsis/*_${VERSION}_x64-setup.exe | head -1)
+          SIG="$EXE.sig"
+
+          # 安装包在桶里用英文名，避免 URL 里出现中文需要转义
+          PKG="$RUNNER_TEMP/PicLogo_${VERSION}_x64-setup.exe"
+          cp "$EXE" "$PKG"
+
+          REMOTE="${CDN_PREFIX}/releases/v${VERSION}/PicLogo_${VERSION}_x64-setup.exe"
+
+          node scripts/upyun-s3.mjs put "$PKG" "$REMOTE"
+
+          NOTES="$(git log -1 --pretty=%s)" node -e "
+            const fs = require('fs');
+            const [v, sig, url] = process.argv.slice(1);
+            fs.writeFileSync('latest.json', JSON.stringify({
+              version: v,
+              notes: process.env.NOTES || '',
+              pub_date: new Date().toISOString(),
+              platforms: { 'windows-x86_64': { signature: fs.readFileSync(sig, 'utf8').trim(), url } }
+            }, null, 2));
+          " "$VERSION" "$SIG" "$CDN_BASE/$REMOTE"
+          cat latest.json
+
+          node scripts/upyun-s3.mjs put latest.json "${CDN_PREFIX}/latest.json"
+
+          # 授权/清单文件：仓库根有就一起放到项目目录下
+          if [ -f license.json ]; then
+            node scripts/upyun-s3.mjs put license.json "${CDN_PREFIX}/license.json"
+          else
+            echo "没有 license.json，跳过"
+          fi
+
+          # 回读校验，防止桶里还是旧版本
+          node scripts/upyun-s3.mjs get "${CDN_PREFIX}/latest.json" > remote.json
+          node -e "const v=JSON.parse(require('fs').readFileSync('remote.json','utf8')).version;console.log('remote version:',v);if(v!==process.argv[1])process.exit(1)" "$VERSION"
